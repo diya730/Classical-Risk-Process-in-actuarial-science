@@ -1,0 +1,188 @@
+---
+title: "acturial_lab7"
+output: html_document
+date: "2025-07-30"
+---
+
+```{r}
+library(shiny)
+library(ggplot2)
+library(dplyr)
+
+# Helper functions
+simulate_surplus <- function(u, c, T, dist_N, dist_X, N_params, X_params, n_sim = 1) {
+  results <- vector("list", n_sim)
+  
+  for (i in 1:n_sim) {
+    time_vec <- 0:T
+    N_t <- switch(
+      dist_N,
+      "Poisson" = rpois(T, lambda = N_params$lambda),
+      "Binomial" = rbinom(T, size = N_params$n, prob = N_params$p),
+      "Negative Binomial" = rnbinom(T, size = N_params$r, prob = N_params$p)
+    )
+    
+    claim_sizes <- lapply(N_t, function(n) {
+      if (n == 0) return(0)
+      switch(
+        dist_X,
+        "Exponential" = sum(rexp(n, rate = X_params$rate)),
+        "Erlang" = sum(rgamma(n, shape = X_params$k, rate = X_params$lambda)),
+        "Gamma" = sum(rgamma(n, shape = X_params$alpha, rate = X_params$beta)),
+        "Pareto" = sum(X_params$x_m / (runif(n))^(1 / X_params$alpha))
+      )
+    })
+    
+    claims_cumsum <- cumsum(unlist(claim_sizes))
+    premiums <- c * time_vec
+    surplus <- u + premiums - claims_cumsum
+    results[[i]] <- data.frame(time = time_vec, surplus = surplus, sim = i)
+  }
+  
+  return(bind_rows(results))
+}
+
+estimate_ruin_prob <- function(u, c, T, dist_N, dist_X, N_params, X_params, n_sim = 1000) {
+  ruin_count <- 0
+  for (i in 1:n_sim) {
+    sim_data <- simulate_surplus(u, c, T, dist_N, dist_X, N_params, X_params, n_sim = 1)
+    if (any(sim_data$surplus < 0)) {
+      ruin_count <- ruin_count + 1
+    }
+  }
+  return(ruin_count / n_sim)
+}
+
+# UI
+ui <- fluidPage(
+  titlePanel("Classical Risk Process Simulation"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      numericInput("u", "Initial Capital (u):", 50),
+      numericInput("c", "Premium Rate (c):", 10),
+      numericInput("T", "Time Horizon (T):", 50),
+      
+      selectInput("dist_N", "Claim Count Distribution:", 
+                  choices = c("Poisson", "Binomial", "Negative Binomial")),
+      
+      conditionalPanel(
+        condition = "input.dist_N == 'Poisson'",
+        numericInput("lambda", "λ (Poisson rate):", 1)
+      ),
+      conditionalPanel(
+        condition = "input.dist_N == 'Binomial'",
+        numericInput("n_bin", "n (trials):", 10),
+        numericInput("p_bin", "p (success prob):", 0.1)
+      ),
+      conditionalPanel(
+        condition = "input.dist_N == 'Negative Binomial'",
+        numericInput("r_nb", "r (failures):", 5),
+        numericInput("p_nb", "p (success prob):", 0.2)
+      ),
+      
+      selectInput("dist_X", "Claim Size Distribution:", 
+                  choices = c("Exponential", "Erlang", "Gamma", "Pareto")),
+      
+      conditionalPanel(
+        condition = "input.dist_X == 'Exponential'",
+        numericInput("rate_exp", "Rate (λ):", 0.5)
+      ),
+      conditionalPanel(
+        condition = "input.dist_X == 'Erlang'",
+        numericInput("k_erlang", "Shape (k):", 2),
+        numericInput("lambda_erlang", "Rate (λ):", 1)
+      ),
+      conditionalPanel(
+        condition = "input.dist_X == 'Gamma'",
+        numericInput("alpha_gamma", "Shape (α):", 2),
+        numericInput("beta_gamma", "Rate (β):", 1)
+      ),
+      conditionalPanel(
+        condition = "input.dist_X == 'Pareto'",
+        numericInput("xm_pareto", "Scale (xₘ):", 1),
+        numericInput("alpha_pareto", "Shape (α):", 2)
+      ),
+      
+      actionButton("run", "Run Simulation")
+    ),
+    
+    mainPanel(
+      plotOutput("surplusPlot"),
+      verbatimTextOutput("ruinProb"),
+      plotOutput("ruinVsUPlot"),
+      tableOutput("ruinTable")
+    )
+  )
+)
+
+# Server
+server <- function(input, output) {
+  observeEvent(input$run, {
+    
+    # Collect distribution parameters
+    N_params <- switch(input$dist_N,
+      "Poisson" = list(lambda = input$lambda),
+      "Binomial" = list(n = input$n_bin, p = input$p_bin),
+      "Negative Binomial" = list(r = input$r_nb, p = input$p_nb)
+    )
+    
+    X_params <- switch(input$dist_X,
+      "Exponential" = list(rate = input$rate_exp),
+      "Erlang" = list(k = input$k_erlang, lambda = input$lambda_erlang),
+      "Gamma" = list(alpha = input$alpha_gamma, beta = input$beta_gamma),
+      "Pareto" = list(x_m = input$xm_pareto, alpha = input$alpha_pareto)
+    )
+    
+    # Surplus Plot
+    surplus_data <- simulate_surplus(input$u, input$c, input$T,
+                                     input$dist_N, input$dist_X,
+                                     N_params, X_params, n_sim = 5)
+    
+    output$surplusPlot <- renderPlot({
+      ggplot(surplus_data, aes(x = time, y = surplus, color = as.factor(sim))) +
+        geom_line(size = 1) +
+        labs(title = "Surplus vs Time", x = "Time", y = "Surplus") +
+        theme_minimal() +
+        theme(legend.position = "none")
+    })
+    
+    # Ruin probability at user-input u
+    ruin_prob <- estimate_ruin_prob(input$u, input$c, input$T,
+                                    input$dist_N, input$dist_X,
+                                    N_params, X_params, n_sim = 1000)
+    
+    output$ruinProb <- renderPrint({
+      cat("Estimated Ruin Probability (u =", input$u, "):", round(ruin_prob, 4))
+    })
+    
+    # Ruin probability over a range of initial capitals
+    u_range <- seq(0, 100, by = 10)
+    ruin_probs <- sapply(u_range, function(u0) {
+      estimate_ruin_prob(u0, input$c, input$T,
+                         input$dist_N, input$dist_X,
+                         N_params, X_params, n_sim = 500)
+    })
+    
+    ruin_df <- data.frame(InitialCapital = u_range, RuinProbability = ruin_probs)
+    
+    output$ruinVsUPlot <- renderPlot({
+      ggplot(ruin_df, aes(x = InitialCapital, y = RuinProbability)) +
+        geom_line(color = "blue") +
+        geom_point(color = "red") +
+        labs(title = "Ruin Probability vs Initial Capital",
+             x = "Initial Capital (u)", y = "Ruin Probability") +
+        theme_minimal()
+    })
+    
+    output$ruinTable <- renderTable({
+      ruin_df
+    })
+  })
+}
+
+# Run the app
+shinyApp(ui = ui, server = server)
+
+```
+
